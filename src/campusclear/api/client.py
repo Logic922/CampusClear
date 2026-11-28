@@ -27,6 +27,7 @@ import time
 import uuid
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from urllib.parse import urlsplit
 
 import cv2
 import numpy as np
@@ -108,6 +109,20 @@ def _safe_recording(settings, name: str) -> Path:
 # --------------------------------------------------------------------------- #
 # 实时
 # --------------------------------------------------------------------------- #
+def _source_port(rtsp: str) -> int | None:
+    """从取流地址里解析端口（只取端口数字，不含凭据与路径，可安全下发给前端）。
+
+    学校流媒体平台常把每路放在独立端口上（8001、8002…几百个），前端要按端口
+    分组展示，否则几百路全挤在一个平铺网格里既难找又费连接。
+    """
+    try:
+        netloc = urlsplit(rtsp).netloc
+        _, _, port = netloc.rpartition("@")[-1].partition(":")
+        return int(port) if port.isdigit() else None
+    except (ValueError, AttributeError):
+        return None
+
+
 @router.get("/client/streams", tags=["client"])
 def list_streams(request: Request, user: dict = Depends(local_user)) -> dict:
     """返回客户端可看的实时源：真实通道 + 一个演示源。
@@ -115,6 +130,9 @@ def list_streams(request: Request, user: dict = Depends(local_user)) -> dict:
     每路附带 ``view_port``：MJPEG 长连接受浏览器「同源 ~6 并发」限制，
     多端口轮转分配可以把观看流量摊开（详见 config.view_port_count 注释）。
     前端用 ``主机:view_port`` 拼图片地址；``view_port`` 为 null 时退回主端口。
+
+    另附 ``port``（源地址里的端口，仅数字）：前端按它分组折叠展示，
+    避免几百路挤成一屏；分组信息不含凭据，可安全下发。
     """
     settings = _settings(request)
     supervisor = _supervisor(request)
@@ -138,6 +156,7 @@ def list_streams(request: Request, user: dict = Depends(local_user)) -> dict:
             "online": bool(pipeline and pipeline.state.connected and pipeline.state.running),
             "url": f"{settings.api_prefix}/client/live/{cam.id}.mjpeg",
             "view_port": _view_port(),
+            "port": _source_port(cam.source_rtsp),
         })
     # 演示源永远在线，保证没有摄像头时客户端不是一片空白
     streams.append({

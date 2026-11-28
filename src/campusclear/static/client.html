@@ -98,6 +98,33 @@
         border-top-color:transparent;border-radius:50%;animation:rot .8s linear infinite;
         vertical-align:-2px;margin-right:6px}
   @keyframes rot{to{transform:rotate(360deg)}}
+  /* ---- 右侧任务栏：进行中的抓帧/增强任务集中在这里，不干扰主界面 ---- */
+  #taskDock{position:fixed;right:14px;top:76px;width:250px;z-index:40;
+    background:var(--panel);border:1px solid var(--line);border-radius:12px;
+    box-shadow:0 6px 24px rgba(0,0,0,.35);font-size:12px}
+  #taskDock .thead{display:flex;align-items:center;gap:8px;padding:9px 12px;cursor:pointer;user-select:none}
+  #taskDock .thead b{font-size:13px}
+  #taskDock .badge{margin-left:auto;background:var(--accent);color:#04121f;border-radius:9px;
+    padding:1px 8px;font-size:11px;font-weight:600}
+  #taskDock .tbody{max-height:44vh;overflow:auto;padding:4px 10px 10px;display:flex;
+    flex-direction:column;gap:7px}
+  #taskDock .titem{background:var(--panel2);border:1px solid var(--line);border-radius:8px;
+    padding:7px 9px;color:var(--fg)}
+  #taskDock .titem .tmeta{color:var(--muted);margin-top:2px;font-size:11px}
+  #taskDock .titem.done{opacity:.65}
+  #taskDock .titem.failed{border-color:#ff7b72}
+  #taskDock .tempty{color:var(--muted);padding:4px 2px}
+  body.dock-collapsed #taskDock .tbody{display:none}
+  /* ---- 数据源按端口分组：几百路时默认收起，展开才建立画面连接 ---- */
+  .group{margin-bottom:6px}
+  .group .ghead{display:flex;align-items:center;gap:10px;background:var(--panel);
+    border:1px solid var(--line);border-radius:10px;padding:10px 14px;cursor:pointer;user-select:none}
+  .group .ghead:hover{border-color:var(--accent)}
+  .group .ghead .gcount{color:var(--muted);font-size:12px}
+  .group .ghead .arrow{color:var(--muted);display:inline-block;transition:transform .15s}
+  .group.open .ghead .arrow{transform:rotate(90deg)}
+  .group .gbody{display:none;padding:12px 2px 2px}
+  .group.open .gbody{display:grid;grid-template-columns:repeat(auto-fill,minmax(320px,1fr));gap:14px}
 </style>
 </head>
 <body>
@@ -172,6 +199,13 @@ rtsp://admin:pass@10.0.0.6:554/cam/realmonitor?channel=1&amp;subtype=0 # 宿舍-
       </div>
       <div id="addMsg" class="status" style="margin-top:10px"></div>
     </div>
+    <div class="frow" id="srcFilterBar" style="margin:6px 0 10px">
+      <input id="srcFilter" placeholder="按名称 / 位置 / 端口过滤…" style="min-width:240px"
+             oninput="renderGroups()">
+      <button class="ghost" onclick="expandAll(true)">全部展开</button>
+      <button class="ghost" onclick="expandAll(false)">全部收起</button>
+      <span class="status" id="srcSummary"></span>
+    </div>
     <div class="grid" id="streams"></div>
   </section>
 
@@ -215,6 +249,16 @@ rtsp://admin:pass@10.0.0.6:554/cam/realmonitor?channel=1&amp;subtype=0 # 宿舍-
   </section>
 </main>
 
+<!-- 右侧任务栏：进行中的抓帧 / 增强任务 -->
+<aside id="taskDock">
+  <div class="thead" onclick="document.body.classList.toggle('dock-collapsed')">
+    <b>任务</b>
+    <span class="badge" id="dockCount">0</span>
+    <span class="status" style="margin-left:8px">点击折叠 / 展开</span>
+  </div>
+  <div class="tbody" id="dockBody"><div class="tempty">暂无进行中的任务</div></div>
+</aside>
+
 <script>
 const API = "/api/v1";
 let selectedRec = null;
@@ -235,34 +279,131 @@ function showTab(t){
   if(live) loadStreams(); else loadRecs();
 }
 
+// ---- 数据源渲染：按端口分组 + 懒加载 ----
+// 背景：学校流媒体平台常把每路放在独立端口上（8001、8002…几百个）。
+// 原实现把所有路平铺成一屏网格，700 路就是 700 条 MJPEG 长连接一起挤在首页，
+// 浏览器同源连接上限直接被打爆。现在：按端口分组、默认收起、展开才建连接。
+let allStreams = [];
+const openGroups = new Set();
+let groupsInitialized = false;
+
+function streamCard(s){
+  const el = document.createElement("div"); el.className = "card";
+  const isDemo = s.kind === "demo";
+  el.innerHTML = `
+    <div class="cap">
+      <span class="dot ${s.online?'on':''}"></span>
+      <b>${esc(s.name)}</b>
+      <span class="loc">${esc(s.location||"")}</span>
+      <span class="spacer" style="flex:1"></span>
+      <span class="rm" onclick="openCompare('${s.id}')">对比</span>
+      <span class="tag ${isDemo?'demo':''}">${isDemo?'演示':'摄像头'}</span>
+      ${(!isDemo && (s.tags||[]).includes('测试')) ? '<span class="tag demo">测试</span>' : ''}
+      ${isDemo ? '' : `<span class="rm" onclick="removeSource('${s.id}')">移除</span>`}
+    </div>
+    ${s.online
+      ? `<img title="点击进入全屏（可开增强 / 截图）" onclick="openViewer('${s.id}','${esc(s.name)}',${s.sub?1:0})" src="${liveUrl(s.id, false, s.view_port)}" alt="">`
+      : `<div style="aspect-ratio:16/9;display:flex;align-items:center;justify-content:center;color:var(--muted)">离线</div>`}
+  `;
+  return el;
+}
+
+function portKey(s){
+  return (s.port == null) ? "未标端口" : String(s.port);
+}
+
+function renderGroups(){
+  const box = document.getElementById("streams");
+  if(!box) return;
+  const filter = (document.getElementById("srcFilter")?.value || "").trim().toLowerCase();
+  box.innerHTML = "";
+  const demo = allStreams.find(s => s.kind === "demo");
+  const cams = allStreams.filter(s => s.kind !== "demo").filter(s => {
+    if(!filter) return true;
+    const hay = `${s.name} ${s.location||""} ${s.port ?? ""} ${(s.tags||[]).join(" ")}`.toLowerCase();
+    return hay.includes(filter);
+  });
+
+  if(demo) box.appendChild(streamCard(demo));
+
+  const groups = new Map();
+  cams.forEach(s => {
+    const k = portKey(s);
+    if(!groups.has(k)) groups.set(k, []);
+    groups.get(k).push(s);
+  });
+  const keys = [...groups.keys()].sort((a, b) => {
+    const na = parseInt(a, 10), nb = parseInt(b, 10);
+    if(!isNaN(na) && !isNaN(nb)) return na - nb;
+    if(isNaN(na) !== isNaN(nb)) return isNaN(na) ? 1 : -1;
+    return a.localeCompare(b);
+  });
+
+  const summary = document.getElementById("srcSummary");
+  if(summary) summary.textContent = cams.length
+    ? `共 ${cams.length} 路 · ${keys.length} 个端口分组（收起的分组不占用预览连接）` : "尚无数据源";
+
+  // 首次加载：路数少（≤9）就全展开，保持小部署的原有体验；多了默认全收起
+  if(!groupsInitialized){
+    groupsInitialized = true;
+    if(cams.length <= 9) keys.forEach(k => openGroups.add(k));
+  }
+
+  for(const k of keys){
+    const list = groups.get(k);
+    const open = openGroups.has(k);
+    const online = list.filter(s => s.online).length;
+    const sec = document.createElement("div");
+    sec.className = "group" + (open ? " open" : "");
+    sec.innerHTML = `
+      <div class="ghead" onclick="toggleGroup('${k}')">
+        <span class="arrow">▶</span>
+        <b>${k === "未标端口" ? k : "端口 " + k}</b>
+        <span class="gcount">${list.length} 路 · 在线 ${online}</span>
+        <span class="spacer" style="flex:1"></span>
+        <span class="status">${open ? "已展开（占用预览连接）" : "已收起（不占连接）"}</span>
+      </div>
+      <div class="gbody"></div>`;
+    if(open){
+      const body = sec.querySelector(".gbody");
+      list.forEach(s => body.appendChild(streamCard(s)));
+    }
+    box.appendChild(sec);
+  }
+}
+
+function toggleGroup(k){
+  openGroups.has(k) ? openGroups.delete(k) : openGroups.add(k);
+  renderGroups();
+}
+
+function expandAll(open){
+  // 依据当前过滤结果决定展开哪些组，避免"全部展开"一次性建立几百条连接
+  const filter = (document.getElementById("srcFilter")?.value || "").trim().toLowerCase();
+  const cams = allStreams.filter(s => s.kind !== "demo").filter(s => {
+    if(!filter) return true;
+    const hay = `${s.name} ${s.location||""} ${s.port ?? ""} ${(s.tags||[]).join(" ")}`.toLowerCase();
+    return hay.includes(filter);
+  });
+  if(open && cams.length > 60){
+    const box = document.getElementById("streams");
+    if(box && !confirm(`即将展开 ${cams.length} 路画面（${cams.length} 条长连接），浏览器可能变卡。继续？`)) return;
+  }
+  const keys = new Set(cams.map(portKey));
+  if(open) keys.forEach(k => openGroups.add(k));
+  else keys.forEach(k => openGroups.delete(k));
+  renderGroups();
+}
+
 async function loadStreams(){
   const box = document.getElementById("streams");
   box.innerHTML = '<div class="status">加载中…</div>';
   try{
     const d = await api("/client/streams");
-    box.innerHTML = "";
+    allStreams = d.streams;
     streamPorts = {};
-    d.streams.forEach(s=>{
-      streamPorts[s.id] = s.view_port || null;
-      const el = document.createElement("div"); el.className = "card";
-      const isDemo = s.kind === "demo";
-      el.innerHTML = `
-        <div class="cap">
-          <span class="dot ${s.online?'on':''}"></span>
-          <b>${esc(s.name)}</b>
-          <span class="loc">${esc(s.location||"")}</span>
-          <span class="spacer" style="flex:1"></span>
-          <span class="rm" onclick="openCompare('${s.id}')">对比</span>
-          <span class="tag ${isDemo?'demo':''}">${isDemo?'演示':'摄像头'}</span>
-          ${(!isDemo && (s.tags||[]).includes('测试')) ? '<span class="tag demo">测试</span>' : ''}
-          ${isDemo ? '' : `<span class="rm" onclick="removeSource('${s.id}')">移除</span>`}
-        </div>
-        ${s.online
-          ? `<img title="点击进入全屏（可开增强 / 截图）" onclick="openViewer('${s.id}','${esc(s.name)}',${s.sub?1:0})" src="${liveUrl(s.id, false, s.view_port)}" alt="">`
-          : `<div style="aspect-ratio:16/9;display:flex;align-items:center;justify-content:center;color:var(--muted)">离线</div>`}
-      `;
-      box.appendChild(el);
-    });
+    d.streams.forEach(s => { streamPorts[s.id] = s.view_port || null; });
+    renderGroups();
     // 还没有任何真实数据源时，直接把“连接设置”摊开，避免用户找不到入口
     if(!d.streams.some(s => s.kind === "camera")) toggleAdd(true);
   }catch(e){ box.innerHTML = '<div class="err">'+esc(e.message)+'</div>'; }
@@ -495,10 +636,60 @@ function shotCardHtml(item){
     <div class="sitem">${esc(item.label || "")}${extra ? (" · " + extra) : ""}</div>`;
 }
 
+// ---- 右侧任务栏：所有进行中的抓帧/增强任务集中显示 ----
+const dockTasks = new Map();
+function dockTask(id, label){
+  dockTasks.set(id, {label: label || "任务", state: "queued", t0: Date.now(), note: ""});
+  renderDock();
+}
+function dockSet(id, state, note){
+  const t = dockTasks.get(id); if(!t) return;
+  t.state = state;
+  t.note = note || "";
+  renderDock();
+}
+function dockFinish(id, ok, note){
+  const t = dockTasks.get(id); if(!t) return;
+  t.state = ok ? "done" : "failed";
+  t.note = note || "";
+  renderDock();
+  setTimeout(() => {
+    const cur = dockTasks.get(id);
+    if(cur && (cur.state === "done" || cur.state === "failed")){
+      dockTasks.delete(id); renderDock();
+    }
+  }, 30000);   // 完成的条目留 30 秒供确认，然后自动清走
+}
+function renderDock(){
+  const body = document.getElementById("dockBody");
+  if(!body) return;
+  const items = [...dockTasks.entries()];
+  const count = document.getElementById("dockCount");
+  if(count) count.textContent = String(items.length);
+  if(!items.length){
+    body.innerHTML = '<div class="tempty">暂无进行中的任务</div>';
+    return;
+  }
+  body.innerHTML = items.map(([id, t]) => {
+    const secs = ((Date.now() - t.t0) / 1000).toFixed(0);
+    const busy = t.state === "queued" || t.state === "running";
+    const icon = busy ? '<span class="spin"></span>' : (t.state === "done" ? "✔ " : "✖ ");
+    let meta;
+    if(t.state === "queued")      meta = `排队中${t.note ? " · " + t.note : ""} · ${secs}s`;
+    else if(t.state === "running") meta = `处理中 · ${secs}s`;
+    else if(t.state === "done")    meta = `完成${t.note ? " · " + t.note : ""}`;
+    else                           meta = `失败${t.note ? " · " + t.note : ""}`;
+    const cls = t.state === "done" ? "done" : (t.state === "failed" ? "failed" : "");
+    return `<div class="titem ${cls}">${icon}${esc(t.label)}<div class="tmeta">${esc(meta)}</div></div>`;
+  }).join("");
+}
+setInterval(() => { if(dockTasks.size) renderDock(); }, 1000);   // 让秒数跳动
+
 // 截图任务轮询：服务端串行跑增强（一张 10~70 秒），这里只负责把状态贴到占位卡上。
 // 用「提交 → 轮询」而不是「发一个长请求等结果」：后者会让浏览器为每张截图占住
 // 一条连接（同源上限 6 条），连点几下就把整个页面的其它请求一起堵死。
 async function pollStill(jobId, pending, labelText){
+  dockTask(jobId, labelText);          // 同步登记到右侧任务栏
   const startedAt = Date.now();
   for(;;){
     await new Promise(r => setTimeout(r, 400));
@@ -508,15 +699,19 @@ async function pollStill(jobId, pending, labelText){
     catch(e){
       pending.className = "shot-pending err";
       pending.innerHTML = `${esc(labelText)} · 查询状态失败：${esc(e.message)}`;
+      dockFinish(jobId, false, e.message);
       return;
     }
     if(job.state === "queued"){
+      const pos = job.position ? `第 ${job.position} 位` : "";
       pending.innerHTML = `<span class="spin"></span>${esc(labelText)} · 排队中` +
         (job.position ? `（第 ${job.position} 位）` : "") + ` · ${secs}s`;
+      dockSet(jobId, "queued", pos);
       continue;
     }
     if(job.state === "running"){
       pending.innerHTML = `<span class="spin"></span>${esc(labelText)} · 增强中 · ${secs}s`;
+      dockSet(jobId, "running");
       continue;
     }
     if(job.state === "done" && job.result){
@@ -525,10 +720,12 @@ async function pollStill(jobId, pending, labelText){
       pending.style.cssText = "display:inline-block;margin:0 12px 12px 0;vertical-align:top;max-width:280px";
       pending.innerHTML = shotCardHtml({url: r.url, label: r.label || labelText,
                                         size: r.width + "×" + r.height, elapsed: job.elapsed_ms});
+      dockFinish(jobId, true, job.elapsed_ms ? (job.elapsed_ms/1000).toFixed(1) + "s" : "");
       return;
     }
     pending.className = "shot-pending err";
     pending.innerHTML = `${esc(labelText)} · 失败：${esc(job.error || "未知原因")}`;
+    dockFinish(jobId, false, job.error || "未知原因");
     return;
   }
 }
