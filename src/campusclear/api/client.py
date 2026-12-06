@@ -21,6 +21,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import re
+import shutil
 import subprocess
 import threading
 import time
@@ -35,12 +36,14 @@ from fastapi import APIRouter, Depends, HTTPException, Request, status
 from fastapi.responses import FileResponse, StreamingResponse
 from starlette.concurrency import run_in_threadpool
 
+from ..compat import ffprobe_available, ffprobe_of, run_kwargs
 from ..core.camera import CameraConfig
 from ..core.demo_source import DemoScene
 from ..core.modes import EnhanceMode, build_for_mode, policy_for
+from ..core.playback import resolve_ffmpeg_bin
 from ..core.planner import build_plan
 from ..core.quality import QualityAnalyzer
-from ..core.snapshot import enhance_still, list_presets
+from ..core.snapshot import align_and_fuse, enhance_still, list_presets, read_frames_around
 from ..core.sources import (
     build_input_args,
     describe_methods,
@@ -52,7 +55,10 @@ logger = logging.getLogger(__name__)
 
 router = APIRouter()
 
-VIDEO_EXT = {".mp4", ".mkv", ".avi", ".mov", ".flv", ".ts"}
+# .dav（海康私有封装）与 .264（裸 H.264 流）允许导入，但会在上传时转封装/转码为 MP4。
+VIDEO_EXT = {".mp4", ".m4v", ".mkv", ".avi", ".mov", ".flv", ".ts", ".dav", ".264"}
+IMPORT_EXT = VIDEO_EXT
+_CODEC_RE = re.compile(r"Video:\s*([A-Za-z0-9_-]+)")
 
 # 演示用合成源（无摄像头时让客户端也有画面）。仅用于演示，不能当画质依据。
 _demo_scene = DemoScene()
@@ -651,9 +657,13 @@ still_jobs = _StillJobs()
 
 def _render_still(settings, frame, preset_key: str, prefix: str, label_format: str,
                   store, user: dict, target: str, audit_action: str,
-                  extra: dict | None = None) -> dict:
-    """把一帧按预设增强、存盘并返回结果字典（同步与异步两条路径共用）。"""
-    output, preset = enhance_still(frame, preset_key, models_dir=settings.models_dir)
+                  extra: dict | None = None, max_long_edge: int | None = None) -> dict:
+    """把一帧按预设增强、存盘并返回结果字典（同步与异步两条路径共用）。
+
+    ``max_long_edge`` 默认走全局 2560px 保护；局部框选传入 0 以保住精确的 2×/4×。
+    """
+    kwargs = {} if max_long_edge is None else {"max_long_edge": max_long_edge}
+    output, preset = enhance_still(frame, preset_key, models_dir=settings.models_dir, **kwargs)
     ok, buf = cv2.imencode(".jpg", output, [int(cv2.IMWRITE_JPEG_QUALITY), 92])
     if not ok:
         raise RuntimeError("编码失败")
@@ -739,6 +749,184 @@ def get_snapshot(name: str, request: Request) -> FileResponse:
 # --------------------------------------------------------------------------- #
 # 回放
 # --------------------------------------------------------------------------- #
+def _parse_region(value, width: int = 0, height: int = 0) -> tuple[int, int, int, int] | None:
+    """把前端框选结果解析成 (x, y, w, h)，并夹到帧范围内。
+
+    兼容三种写法：``"x,y,w,h"`` 字符串、``[x,y,w,h]`` 列表、``{"x":..}`` 字典。
+    参数来自本机客户端，但仍做数值与边界校验——非法框选不应该让后台任务
+    莫名其妙地失败，更不应该让 numpy 切出空帧。
+    """
+    if value is None or value == "":
+        return None
+    if isinstance(value, str):
+        parts = value.split(",")
+    elif isinstance(value, (list, tuple)):
+        parts = list(value)
+    elif isinstance(value, dict):
+        parts = [value.get(key) for key in ("x", "y", "w", "h")]
+    else:
+        raise HTTPException(status.HTTP_400_BAD_REQUEST, "region 必须是 x,y,w,h 四元组")
+
+    if len(parts) != 4:
+        raise HTTPException(status.HTTP_400_BAD_REQUEST, "region 需要四个数字：x,y,w,h")
+    try:
+        x, y, w, h = (int(round(float(part))) for part in parts)
+    except (TypeError, ValueError) as exc:
+        raise HTTPException(status.HTTP_400_BAD_REQUEST, "region 的 x,y,w,h 必须是数字") from exc
+    if w <= 0 or h <= 0:
+        raise HTTPException(status.HTTP_400_BAD_REQUEST, "region 的 w/h 必须大于 0")
+
+    if width > 0 and height > 0:
+        x = min(max(0, x), width - 1)
+        y = min(max(0, y), height - 1)
+        w = min(w, width - x)
+        h = min(h, height - y)
+    return x, y, w, h
+
+
+def _probe_codec(ffmpeg_bin: str, path: Path, suffix: str) -> str:
+    """探测导入文件的视频编码；ffprobe 不可用时退回解析 ``ffmpeg -i``。
+
+    裸 H.264 流没有容器头，ffmpeg 自动探测经常认不出来，直接按扩展名认定为 h264。
+    """
+    if suffix == ".264":
+        return "h264"
+
+    if ffprobe_available(ffmpeg_bin):
+        try:
+            result = subprocess.run(
+                [ffprobe_of(ffmpeg_bin), "-v", "error", "-select_streams", "v:0",
+                 "-show_entries", "stream=codec_name", "-of", "default=nw=1:nk=1", str(path)],
+                capture_output=True, text=True, timeout=20, check=False,
+                encoding="utf-8", errors="replace", **run_kwargs(),
+            )
+            if result.returncode == 0 and result.stdout.strip():
+                return result.stdout.strip().splitlines()[0].strip().lower()
+        except (OSError, subprocess.SubprocessError):
+            pass
+
+    hint_sets: list[list[str]] = [[]]
+    if suffix == ".dav":
+        # 海康 .dav 多为 TS 封装，自动探测失败时显式指定解复用器再试一次
+        hint_sets.append(["-f", "mpegts"])
+    for hints in hint_sets:
+        try:
+            result = subprocess.run(
+                [ffmpeg_bin, "-hide_banner", *hints, "-i", str(path)],
+                capture_output=True, text=True, timeout=20, check=False,
+                encoding="utf-8", errors="replace", **run_kwargs(),
+            )
+        except (OSError, subprocess.SubprocessError):
+            continue
+        match = _CODEC_RE.search(result.stderr or "")
+        if match:
+            return match.group(1).lower()
+    return "unknown"
+
+
+def _transcode_to_mp4(
+    ffmpeg_bin: str, source: Path, target: Path, suffix: str, codec: str
+) -> None:
+    """把导入文件转成浏览器可播的 MP4：H.264 直接转封装，其它编码重新编码。"""
+    if suffix == ".264":
+        hint_sets = [["-f", "h264", "-r", "25"]]   # 裸流无时间戳，给定标称帧率
+    elif suffix == ".dav":
+        hint_sets = [["-f", "mpegts"], []]         # 常见 TS 封装优先
+    else:
+        hint_sets = [[]]
+
+    if codec == "h264":
+        video_args = ["-c:v", "copy"]
+    else:
+        video_args = [
+            "-c:v", "libx264", "-preset", "veryfast", "-crf", "20",
+            "-pix_fmt", "yuv420p",
+        ]
+
+    errors: list[str] = []
+    for hints in hint_sets:
+        command = [
+            ffmpeg_bin, "-hide_banner", "-loglevel", "error", "-y",
+            *hints, "-i", str(source), "-an", *video_args,
+            "-movflags", "+faststart", str(target),
+        ]
+        try:
+            result = subprocess.run(
+                command, capture_output=True, text=True, timeout=900, check=False,
+                encoding="utf-8", errors="replace", **run_kwargs(),
+            )
+        except (OSError, subprocess.SubprocessError) as exc:
+            errors.append(str(exc))
+            continue
+        if result.returncode == 0 and target.exists() and target.stat().st_size > 0:
+            return
+        errors.append((result.stderr or "").strip()[-400:])
+        target.unlink(missing_ok=True)
+    raise RuntimeError("；".join(errors) or "ffmpeg 转码失败")
+
+
+@router.post("/client/recordings/upload", status_code=status.HTTP_201_CREATED, tags=["client"])
+async def upload_recording(request: Request, name: str = "", user: dict = Depends(local_user)) -> dict:
+    """导入录像文件（``application/octet-stream`` 裸流 + ``?name=`` 文件名）。
+
+    不用 multipart 是为了守住「离线、零额外依赖」：Starlette 原生支持
+    ``request.stream()``，前端 ``fetch`` 直接把 ``File`` 当 body 上传即可。
+
+    文件名放在 ``.uploads/`` 暂存目录，只有转好的浏览器可播 MP4 才进录像根目录，
+    这样 ``/client/recordings`` 列表里不会出现点不开的 .dav/.264。
+    """
+    original = Path(name or request.headers.get("x-file-name", "") or "").name.strip()
+    suffix = Path(original).suffix.lower()
+    if suffix not in IMPORT_EXT:
+        allowed = ", ".join(sorted(IMPORT_EXT))
+        raise HTTPException(status.HTTP_400_BAD_REQUEST, f"不支持的录像格式 {suffix or '(无扩展名)'}；支持：{allowed}")
+
+    settings = _settings(request)
+    base = _recordings_dir(settings)
+    staging = base / ".uploads"
+    staging.mkdir(parents=True, exist_ok=True)
+    safe_stem = re.sub(r"[^\w\u4e00-\u9fff.-]+", "_", Path(original).stem).strip("._") or "recording"
+    source = staging / f"{uuid.uuid4().hex[:8]}_{safe_stem}{suffix}"
+    bytes_written = 0
+    try:
+        with source.open("wb") as stream:
+            async for chunk in request.stream():
+                stream.write(chunk)
+                bytes_written += len(chunk)
+    except OSError as exc:
+        source.unlink(missing_ok=True)
+        raise HTTPException(status.HTTP_500_INTERNAL_SERVER_ERROR, f"保存上传文件失败: {exc}") from exc
+    if bytes_written == 0:
+        source.unlink(missing_ok=True)
+        raise HTTPException(status.HTTP_400_BAD_REQUEST, "上传内容为空")
+
+    target = base / f"{safe_stem}-{uuid.uuid4().hex[:6]}.mp4"
+    try:
+        ffmpeg_bin = resolve_ffmpeg_bin(settings.ffmpeg_bin)
+        codec = _probe_codec(ffmpeg_bin, source, suffix)
+        converted = True
+        if codec == "h264" and suffix == ".mp4":
+            shutil.copyfile(source, target)   # 已是标准 MP4，无需重编码
+            converted = False
+        else:
+            _transcode_to_mp4(ffmpeg_bin, source, target, suffix, codec)
+    except (RuntimeError, OSError, subprocess.SubprocessError) as exc:
+        target.unlink(missing_ok=True)
+        raise HTTPException(status.HTTP_500_INTERNAL_SERVER_ERROR, f"转码失败: {exc}") from exc
+
+    request.app.state.store.add_audit(
+        "client_upload_recording", username=user["username"], target=target.name,
+        detail=f"codec={codec},converted={converted}", client_ip=user.get("client_ip", ""),
+    )
+    return {
+        "name": target.name,
+        "original_name": original,
+        "codec": codec,
+        "converted": converted,
+        "size_mb": round(target.stat().st_size / 1024 / 1024, 2),
+    }
+
+
 @router.get("/client/recordings", tags=["client"])
 def list_recordings(request: Request, user: dict = Depends(local_user)) -> dict:
     settings = _settings(request)
@@ -772,8 +960,12 @@ def snapshot_from_recording(request: Request, payload: dict, user: dict = Depend
 
     与 ``take_snapshot``（从实时流抓帧）的区别：这里源是已落盘的录像 MP4，
     用 ``cv2.VideoCapture`` 按 ``CAP_PROP_POS_MSEC`` 精确 seek 到目标时间，
-    读一帧 → ``enhance_still`` → 存盘。单帧可用最重预设（取证 4×）。
+    读一帧 → ``enhance_still`` → 存盘。单帧可用最重预设（取证 2×，输出长边受 2560px 保护）。
 
+    ``region`` 可选，格式 ``[x, y, w, h]``（也兼容 ``"x,y,w,h"`` 与同名字典）：
+    只对该框选区域做增强/放大，坐标是**录像原始分辨率**下的像素值，超出边界会夹住。
+    ``multi_frame`` 可选（默认 ``False``）：以 ``t`` 为中心读 11 帧，ECC 对齐后中值融合，
+    适合静止/慢速目标；对齐失败或残差过大的帧自动跳过以防重影。
     ``wait: false`` 时入队并立刻返回，前端轮询 ``/client/snapshot-jobs/{id}``；
     默认同步返回（兼容旧调用）。seek 与推理都放在任务里，请求本身不阻塞。
     """
@@ -783,25 +975,54 @@ def snapshot_from_recording(request: Request, payload: dict, user: dict = Depend
 
     t = float(payload.get("time") or 0.0)
     preset_key = payload.get("preset") or "forensic"
+    region = _parse_region(payload.get("region"))   # 入参立刻校验格式，错误同步返回
+    multi_frame = bool(payload.get("multi_frame", False))
     store = request.app.state.store
 
     def render() -> dict:
         cap = cv2.VideoCapture(str(path))
         if not cap.isOpened():
             raise RuntimeError(f"无法打开录像: {name}")
+        fusion: dict | None = None
         try:
-            if t > 0:
-                cap.set(cv2.CAP_PROP_POS_MSEC, t * 1000.0)
-            ok, frame = cap.read()
             fps = cap.get(cv2.CAP_PROP_FPS) or 25.0
+            width = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH) or 0)
+            height = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT) or 0)
+            box = _parse_region(region, width, height)
+
+            if multi_frame:
+                # 先裁剪再对齐：ROI 小，11 帧 ECC 才跑得动
+                frames, center = read_frames_around(cap, t, fps, region=box)
+                if not frames:
+                    raise RuntimeError(f"在 {t:.1f}s 附近读不到帧（录像可能短于该时长）")
+                frame, fusion = align_and_fuse(frames, center=center)
+            else:
+                if t > 0:
+                    cap.set(cv2.CAP_PROP_POS_MSEC, t * 1000.0)
+                ok, frame = cap.read()
+                if not ok or frame is None:
+                    raise RuntimeError(f"在 {t:.1f}s 处抓不到帧（录像可能短于该时长）")
+                if box:
+                    box = _parse_region(box, frame.shape[1], frame.shape[0])
+                    x, y, w, h = box
+                    frame = frame[y:y + h, x:x + w]
         finally:
             cap.release()
-        if not ok or frame is None:
-            raise RuntimeError(f"在 {t:.1f}s 处抓不到帧（录像可能短于该时长）")
+
+        label = "{label} @ " + f"{t:.1f}s"
+        if box:
+            label += f" · 框选 {box[2]}x{box[3]}"
+        if fusion:
+            label += f" · 多帧融合 {fusion['frames_used']}/{fusion['frames_read']}"
         return _render_still(
-            settings, frame, preset_key, "rec", "{label} @ " + f"{t:.1f}s",
+            settings, frame, preset_key, "rec", label,
             store, user, name, "client_snapshot_recording",
-            extra={"source_fps": round(fps, 1)},
+            extra={
+                "source_fps": round(fps, 1),
+                "region": list(box) if box else None,
+                **({"multi_frame": fusion} if fusion else {}),
+            },
+            max_long_edge=0 if box else None,   # 框选局部要精确的 2×/4×，不吃全图尺寸保护
         )
 
     if payload.get("wait") is False:
@@ -856,6 +1077,7 @@ class _Jobs:
                 start=params.get("start"),
                 end=params.get("end"),
                 progress_cb=lambda n: job.__setitem__("progress_frames", n),
+                ffmpeg_bin=settings.ffmpeg_bin,
             )
             job["result"] = result.as_dict()
             job["state"] = "done"

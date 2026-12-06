@@ -76,13 +76,32 @@
                  display:flex;flex-direction:column;min-height:0}
   #viewer .vshead{padding:10px 12px;border-bottom:1px solid var(--line);font-size:13px;color:var(--muted)}
   #viewer .shotlist{overflow:auto;padding:10px;display:flex;flex-direction:column;gap:10px}
-  #viewer .shotlist img{width:100%;border-radius:8px;border:1px solid var(--line);cursor:zoom-in}
+  #viewer .shotlist img{width:100%;max-height:280px;object-fit:contain;display:block;
+                        border-radius:8px;border:1px solid var(--line);cursor:zoom-in}
   #viewer .shotlist .sitem{font-size:11px;color:var(--muted);margin-top:3px}
+  /* 回放/实时截图卡片：原图可能是 8K，必须限宽限高，不能让 <img> 原尺寸撑破容器 */
+  .shot-card{max-width:280px;margin:0 12px 12px 0;vertical-align:top}
+  .shot-card img{width:100%;max-height:280px;object-fit:contain;display:block;
+                 background:#000;border-radius:8px;border:1px solid var(--line);cursor:zoom-in}
+  .shot-card .sitem{font-size:11px;color:var(--muted);margin-top:3px}
+  .shot-card .sopen{font-size:11px;color:var(--accent);display:inline-block;margin-top:3px}
+  /* 回放播放器上的框选覆盖层 */
+  .rec-wrap{position:relative;width:100%;max-width:900px;margin-top:12px;cursor:crosshair}
+  .rec-wrap video{width:100%;display:block}
+  #recSelBox{position:absolute;display:none;pointer-events:none;
+             border:2px solid var(--accent);background:rgba(62,166,255,.18)}
   button.ghost{background:#2a323c;color:var(--fg);border:none;padding:8px 14px;
                border-radius:8px;cursor:pointer;font-size:14px}
   #lightbox{position:fixed;inset:0;background:rgba(0,0,0,.95);z-index:60;display:flex;
-            align-items:center;justify-content:center;cursor:zoom-out}
-  #lightbox img{max-width:98vw;max-height:98vh;object-fit:contain}
+            flex-direction:column;align-items:center;justify-content:center}
+  #lightbox .lb-stage{flex:1;min-height:0;width:100%;display:flex;align-items:center;
+                      justify-content:center;cursor:zoom-out}
+  #lightbox img{max-width:98vw;max-height:100%;object-fit:contain}
+  #lightbox .lb-bar{width:100%;flex:none;display:flex;flex-wrap:wrap;align-items:center;
+                    gap:12px;padding:10px 18px;background:#12161b;border-top:1px solid var(--line);
+                    cursor:default}
+  #lightbox .lb-bar input[type=range]{width:150px;accent-color:var(--accent)}
+  #lightbox .lb-bar label{flex-direction:row;align-items:center;white-space:nowrap}
   #compare{position:fixed;inset:0;background:rgba(0,0,0,.96);z-index:51;display:flex;
            flex-direction:column;align-items:center;justify-content:center;cursor:zoom-out}
   #compare .cmp{display:flex;gap:8px;max-width:98vw}
@@ -212,7 +231,12 @@ rtsp://admin:pass@10.0.0.6:554/cam/realmonitor?channel=1&amp;subtype=0 # 宿舍-
   <!-- 回放 -->
   <section id="view-play" class="hide">
     <p class="hint">从录像目录选一段录像 → 拖到目标帧 → 截图并增强（按需重量档，慢一点没关系）。
-       也可对整段做离线增强任务（重量档，产出增强 MP4）。</p>
+       在画面上<b>按住鼠标拖拽</b>可框选局部，只对框选区域做 2×/4× 放大；也可对整段做离线增强任务。</p>
+    <div class="toolbar" style="display:flex;gap:10px;align-items:center;flex-wrap:wrap">
+      <button class="primary" onclick="document.getElementById('recFileInput').click()">＋ 导入录像</button>
+      <input type="file" id="recFileInput" class="hide" accept=".mp4,.m4v,.mkv,.avi,.mov,.flv,.ts,.dav,.264" multiple>
+      <span class="status" id="recImportStatus">支持 .mp4 / .dav / .264，非 H.264 会自动转为浏览器可播的 MP4</span>
+    </div>
     <div class="rec-list" id="recs"></div>
     <div class="panel" id="recPlayerPanel" style="display:none">
       <div class="frow" style="align-items:center">
@@ -221,9 +245,20 @@ rtsp://admin:pass@10.0.0.6:554/cam/realmonitor?channel=1&amp;subtype=0 # 宿舍-
         <label>截图预设
           <select id="recPreset"></select>
         </label>
+        <label>框选放大
+          <select id="recRegionScale"><option value="2">2×</option><option value="4">4×</option></select>
+        </label>
+        <label class="vtoggle" title="以目标时间点为中心取 11 帧，对齐后中值融合；适合静止/慢速目标">
+          <input type="checkbox" id="recMultiFrame"> 多帧融合（适合静止/慢速目标）
+        </label>
+        <button class="ghost" id="recClearSel" onclick="clearRegion()" style="display:none">清除框选</button>
         <button class="primary" id="recShotBtn" onclick="recShot()">截图并增强</button>
       </div>
-      <video id="recVideo" controls preload="metadata" style="margin-top:12px"></video>
+      <div class="rec-wrap" id="recVideoWrap">
+        <video id="recVideo" controls preload="metadata"></video>
+        <div id="recSelBox"></div>
+      </div>
+      <div id="recSelStatus" class="status" style="margin-top:8px"></div>
       <div id="recShotStatus" class="status" style="margin-top:8px"></div>
       <div class="result" id="recShots" style="margin-top:12px"></div>
     </div>
@@ -262,6 +297,7 @@ rtsp://admin:pass@10.0.0.6:554/cam/realmonitor?channel=1&amp;subtype=0 # 宿舍-
 <script>
 const API = "/api/v1";
 let selectedRec = null;
+let selectedRegion = null;   // 录像原始分辨率下的 {x,y,w,h}，由播放器拖拽框选产生
 
 async function api(path, opts={}){
   opts.headers = Object.assign({"Content-Type":"application/json"}, opts.headers||{});
@@ -472,6 +508,90 @@ function openRecPlayer(name){
   v.currentTime = 0;
   document.getElementById("recShots").innerHTML = "";
   document.getElementById("recShotStatus").textContent = "";
+  clearRegion();
+}
+
+// ---- 录像导入：裸流上传，避免引入 multipart 依赖 ----
+async function importRecording(file){
+  const st = document.getElementById("recImportStatus");
+  st.className = "status";
+  st.textContent = `正在导入 ${file.name}…`;
+  try{
+    const r = await fetch(`${API}/client/recordings/upload?name=${encodeURIComponent(file.name)}`, {
+      method: "POST", headers: {"Content-Type": "application/octet-stream"}, body: file
+    });
+    if(!r.ok) throw new Error((await r.text()) || r.status);
+    const d = await r.json();
+    st.textContent = `已导入 ${d.original_name} → ${d.name}` +
+      (d.converted ? `（原编码 ${d.codec}，已转为 H.264 MP4）` : "（H.264 MP4，直接可用）");
+    loadRecs();
+  }catch(e){
+    st.className = "err";
+    st.textContent = "导入失败：" + e.message;
+  }
+}
+document.getElementById("recFileInput").addEventListener("change", e => {
+  Array.from(e.target.files || []).forEach(importRecording);
+  e.target.value = "";
+});
+
+// ---- 播放器框选：拖拽结束才落定区域，轻点画面不影响播放/暂停 ----
+function clearRegion(){
+  selectedRegion = null;
+  document.getElementById("recSelBox").style.display = "none";
+  document.getElementById("recClearSel").style.display = "none";
+  document.getElementById("recSelStatus").textContent = "在画面上按住鼠标拖拽可框选局部区域（2×/4×）";
+}
+function initRegionSelection(){
+  const wrap = document.getElementById("recVideoWrap");
+  const video = document.getElementById("recVideo");
+  const box = document.getElementById("recSelBox");
+  let dragging = false, sx = 0, sy = 0;
+
+  const point = e => {
+    const r = video.getBoundingClientRect();
+    return {x: Math.min(Math.max(e.clientX - r.left, 0), r.width),
+            y: Math.min(Math.max(e.clientY - r.top, 0), r.height)};
+  };
+  wrap.addEventListener("mousedown", e => {
+    if(e.button !== 0 || !video.videoWidth) return;
+    const p = point(e);
+    if(p.y > video.getBoundingClientRect().height - 42) return;  // 底部控制条留给播放/拖进度
+    dragging = true;
+    sx = p.x; sy = p.y;
+    box.style.display = "block";
+    box.style.left = sx + "px"; box.style.top = sy + "px";
+    box.style.width = "0px"; box.style.height = "0px";
+    e.preventDefault();
+  });
+  document.addEventListener("mousemove", e => {
+    if(!dragging) return;
+    const p = point(e);
+    box.style.left = Math.min(sx, p.x) + "px";
+    box.style.top = Math.min(sy, p.y) + "px";
+    box.style.width = Math.abs(p.x - sx) + "px";
+    box.style.height = Math.abs(p.y - sy) + "px";
+  });
+  document.addEventListener("mouseup", e => {
+    if(!dragging) return;
+    dragging = false;
+    const p = point(e);
+    const rect = video.getBoundingClientRect();
+    const px = Math.abs(p.x - sx), py = Math.abs(p.y - sy);
+    if(px < 8 || py < 8 || rect.width <= 0 || rect.height <= 0){ clearRegion(); return; }
+    // 显示框用的是 CSS 像素，提交给后端的必须是录像原始分辨率坐标
+    const kx = video.videoWidth / rect.width, ky = video.videoHeight / rect.height;
+    selectedRegion = {
+      x: Math.max(0, Math.round(Math.min(sx, p.x) * kx)),
+      y: Math.max(0, Math.round(Math.min(sy, p.y) * ky)),
+      w: Math.max(1, Math.round(px * kx)),
+      h: Math.max(1, Math.round(py * ky)),
+    };
+    document.getElementById("recClearSel").style.display = "";
+    document.getElementById("recSelStatus").textContent =
+      `已框选 ${selectedRegion.x},${selectedRegion.y},${selectedRegion.w},${selectedRegion.h}` +
+      "（截图仅增强此区域）";
+  });
 }
 
 async function recShot(){
@@ -479,21 +599,34 @@ async function recShot(){
   const v = document.getElementById("recVideo");
   const t = v.currentTime || 0;
   const sel = document.getElementById("recPreset");
-  const preset = sel.value || "forensic";
-  const presetText = (sel.selectedOptions[0] && sel.selectedOptions[0].text) || preset;
+  let preset = sel.value || "forensic";
+  let presetText = (sel.selectedOptions[0] && sel.selectedOptions[0].text) || preset;
+  const payload = {recording: selectedRec, time: t, preset, wait: false};
+  if(selectedRegion){
+    const scale = document.getElementById("recRegionScale").value;
+    preset = scale === "4" ? "sr4" : "sr2";   // 框选区域才用超分倍率
+    presetText = `框选 ${scale}× 超分`;
+    payload.preset = preset;
+    payload.region = [selectedRegion.x, selectedRegion.y, selectedRegion.w, selectedRegion.h];
+  }
+  const multi = document.getElementById("recMultiFrame").checked;
+  if(multi){
+    payload.multi_frame = true;
+    presetText += " · 多帧融合";
+  }
   const labelText = `${presetText} @ ${t.toFixed(1)}s`;
   const pending = addPendingShot("recShots", labelText);
   document.getElementById("recShotStatus").textContent = "";
   try{
-    const q = await api("/client/snapshot-recording", {method:"POST", body: JSON.stringify({
-      recording: selectedRec, time: t, preset, wait: false
-    })});
+    const q = await api("/client/snapshot-recording", {method:"POST", body: JSON.stringify(payload)});
     await pollStill(q.id, pending, labelText);
   }catch(e){
     pending.className = "shot-pending err";
     pending.innerHTML = `${esc(labelText)} · 失败：${esc(e.message)}`;
   }
 }
+initRegionSelection();
+clearRegion();
 
 async function pollJob(id){
   const st = document.getElementById("jobStatus");
@@ -632,8 +765,12 @@ function addPendingShot(boxId, label){
 }
 function shotCardHtml(item){
   const extra = [item.size, item.elapsed ? (item.elapsed/1000).toFixed(1) + "s" : ""].filter(Boolean).join(" · ");
-  return `<img src="${esc(item.url)}?t=${Date.now()}" title="点击放大" onclick="openLightbox(this.src)">
-    <div class="sitem">${esc(item.label || "")}${extra ? (" · " + extra) : ""}</div>`;
+  const url = `${esc(item.url)}?t=${Date.now()}`;
+  return `<div class="shot-card">
+    <img src="${url}" title="点击放大，Esc 退出" onclick="openLightbox(this.src)">
+    <div class="sitem">${esc(item.label || "")}${extra ? (" · " + extra) : ""}</div>
+    <a class="sopen" href="${url}" target="_blank" rel="noopener">在新窗口打开原图 ↗</a>
+  </div>`;
 }
 
 // ---- 右侧任务栏：所有进行中的抓帧/增强任务集中显示 ----
@@ -760,9 +897,56 @@ async function loadShots(){
   box.innerHTML = "";
   try{ const d = await api("/client/snapshots"); d.snapshots.forEach(s => addShot({url: s.url})); }catch(e){}
 }
+// ---- 截图预览：亮度/对比度实时微调 + canvas 导出（纯前端，不回后端） ----
+let lightboxSrc = "";
+function lightboxFilter(){
+  const b = Number(document.getElementById("lbBrightness").value);
+  const c = Number(document.getElementById("lbContrast").value);
+  return `brightness(${1 + b/100}) contrast(${1 + c/100})`;
+}
 function openLightbox(src){
+  lightboxSrc = src;
   document.getElementById("lightboxImg").src = src;
+  resetLightboxAdjust();
   document.getElementById("lightbox").classList.remove("hide");
+}
+function closeLightbox(){
+  document.getElementById("lightbox").classList.add("hide");
+  document.getElementById("lightboxImg").src = "";
+  lightboxSrc = "";
+}
+function applyLightboxAdjust(){
+  const b = Number(document.getElementById("lbBrightness").value);
+  const c = Number(document.getElementById("lbContrast").value);
+  document.getElementById("lightboxImg").style.filter = lightboxFilter();
+  document.getElementById("lbValues").textContent =
+    `亮度 ${b>0?"+":""}${b} · 对比度 ${c>0?"+":""}${c}`;
+}
+function resetLightboxAdjust(){
+  document.getElementById("lbBrightness").value = 0;
+  document.getElementById("lbContrast").value = 0;
+  applyLightboxAdjust();
+}
+function saveLightboxAdjust(){
+  const img = document.getElementById("lightboxImg");
+  if(!img.complete || !img.naturalWidth){ alert("图片尚未加载完成"); return; }
+  const canvas = document.createElement("canvas");
+  canvas.width = img.naturalWidth;
+  canvas.height = img.naturalHeight;
+  const ctx = canvas.getContext("2d");
+  ctx.filter = lightboxFilter();        // 与预览用同一个滤镜字符串，所见即所得
+  ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
+  let name = "adjusted.png";
+  try{
+    const base = decodeURIComponent(new URL(lightboxSrc, location.href).pathname.split("/").pop() || "");
+    if(base) name = base.replace(/\.[^.]+$/, "") + "-adjusted.png";
+  }catch(e){}
+  const link = document.createElement("a");
+  link.href = canvas.toDataURL("image/png");
+  link.download = name;
+  document.body.appendChild(link);
+  link.click();
+  link.remove();
 }
 async function loadPresets(){
   try{
@@ -776,7 +960,7 @@ async function loadPresets(){
 }
 document.addEventListener("keydown", e=>{
   if(e.key === "Escape"){
-    document.getElementById("lightbox").classList.add("hide");
+    closeLightbox();
     closeCompare();
     closeViewer();
   }
@@ -828,8 +1012,21 @@ loadPresets();
   </div>
 </div>
 
-<div id="lightbox" class="hide" onclick="this.classList.add('hide')">
-  <img id="lightboxImg" alt="">
+<div id="lightbox" class="hide" onclick="if(event.target===this) closeLightbox()">
+  <div class="lb-stage" onclick="closeLightbox()">
+    <img id="lightboxImg" alt="" onclick="event.stopPropagation()">
+  </div>
+  <div class="lb-bar" onclick="event.stopPropagation()">
+    <label>亮度 <input type="range" id="lbBrightness" min="-100" max="100" value="0"
+                       oninput="applyLightboxAdjust()"></label>
+    <label>对比度 <input type="range" id="lbContrast" min="-100" max="100" value="0"
+                         oninput="applyLightboxAdjust()"></label>
+    <span class="status" id="lbValues">亮度 0 · 对比度 0</span>
+    <button class="ghost" onclick="resetLightboxAdjust()">重置</button>
+    <button class="primary" onclick="saveLightboxAdjust()">保存调节后图片</button>
+    <span class="spacer" style="flex:1"></span>
+    <button class="ghost" onclick="closeLightbox()">关闭</button>
+  </div>
 </div>
 
 <div id="compare" class="hide" onclick="closeCompare()">
